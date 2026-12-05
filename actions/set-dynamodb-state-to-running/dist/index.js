@@ -43806,6 +43806,99 @@ const $ZodUnion = /*@__PURE__*/ $constructor("$ZodUnion", (inst, def) => {
         });
     };
 });
+function discriminatorMap(def) {
+    const map = new Map();
+    for (const option of def.options) {
+        const values = option._zod.propValues?.[def.discriminator];
+        if (!values || values.size === 0)
+            throw new Error(`Invalid discriminated union option at index "${def.options.indexOf(option)}"`);
+        for (const value of values) {
+            if (map.has(value)) {
+                if (value !== undefined)
+                    throw new Error(`Duplicate discriminator value "${String(value)}"`);
+                // keep the collision marked so a later member cannot reclaim it
+                map.set(value, null);
+            }
+            else {
+                map.set(value, option);
+            }
+        }
+    }
+    return map;
+}
+const $ZodDiscriminatedUnion = 
+/*@__PURE__*/
+$constructor("$ZodDiscriminatedUnion", (inst, def) => {
+    def.inclusive = false;
+    $ZodUnion.init(inst, def);
+    const _super = inst._zod.parse;
+    defineLazyInternal(inst, "propValues", (zod) => {
+        const propValues = {};
+        let undefinedCount = 0;
+        for (const option of zod.def.options) {
+            const pv = option._zod.propValues;
+            if (!pv || Object.keys(pv).length === 0)
+                throw new Error(`Invalid discriminated union option at index "${zod.def.options.indexOf(option)}"`);
+            if (pv[zod.def.discriminator]?.has(undefined))
+                undefinedCount++;
+            for (const [k, v] of Object.entries(pv)) {
+                if (!Object.prototype.hasOwnProperty.call(propValues, k)) {
+                    assignProp(propValues, k, new Set());
+                }
+                for (const val of v) {
+                    propValues[k].add(val);
+                }
+            }
+        }
+        if (!zod.def.unionFallback && undefinedCount > 1)
+            propValues[zod.def.discriminator]?.delete(undefined);
+        return propValues;
+    });
+    // Checked now rather than in the lookup map below, so an option that lacks the discriminator fails at the `discriminatedUnion` call instead of on the first object parsed. Options whose shape cannot be enumerated without resolving it — pipes and lazies — are left to the map.
+    def.options.forEach((option, i) => {
+        const propShape = rawShape(option._zod.def);
+        if (propShape && !Object.prototype.hasOwnProperty.call(propShape, def.discriminator)) {
+            throw new Error(`Invalid discriminated union option at index "${i}"`);
+        }
+    });
+    const disc = cached(() => discriminatorMap(def));
+    inst._zod.parse = (payload, ctx) => {
+        const input = payload.value;
+        if (!isObject(input)) {
+            payload.issues.push({
+                code: "invalid_type",
+                expected: "object",
+                input,
+                inst,
+            });
+            return payload;
+        }
+        const value = input?.[def.discriminator];
+        const opt = disc.value.get(value);
+        // forward metadata cannot choose an encoder for an absent tag
+        if (opt && (value !== undefined || ctx.direction !== "backward")) {
+            return opt._zod.run(payload, ctx);
+        }
+        // Fall back to union matching when the fast discriminator path fails:
+        // - explicitly enabled via unionFallback, or
+        // - during backward direction (encode), since codec-based discriminators have different values in forward vs backward directions
+        if (def.unionFallback || ctx.direction === "backward") {
+            return _super(payload, ctx);
+        }
+        // no matching discriminator
+        payload.issues.push({
+            code: "invalid_union",
+            errors: [],
+            note: "No matching discriminator",
+            discriminator: def.discriminator,
+            options: Array.from(disc.value.keys()).filter((value) => disc.value.get(value) !== null),
+            input,
+            path: [def.discriminator],
+            inst,
+        });
+        return payload;
+    };
+});
 const $ZodIntersection = /*@__PURE__*/ $constructor("$ZodIntersection", (inst, def) => {
     $ZodType.init(inst, def);
     inst._zod.parse = (payload, ctx) => {
@@ -44114,6 +44207,33 @@ const $ZodEnum = /*@__PURE__*/ $constructor("$ZodEnum", (inst, def) => {
         payload.issues.push({
             code: "invalid_value",
             values,
+            input,
+            inst,
+        });
+        return payload;
+    };
+});
+const $ZodLiteral = /*@__PURE__*/ $constructor("$ZodLiteral", (inst, def) => {
+    $ZodType.init(inst, def);
+    const values = new Set(def.values);
+    inst._zod.values = values;
+    defineLazyInternal(inst, "pattern", (zod) => {
+        const vals = zod.def.values;
+        // unmatchable fallback, RE2-safe: an empty alternation would compile to /^()$/, which matches ""
+        return new RegExp(vals.length
+            ? `^(${vals
+                .map((o) => typeof o === "string" ? escapeRegex(o) : o ? escapeRegex(o.toString()) : String(o))
+                .join("|")})$`
+            : "^[^\\s\\S]$");
+    });
+    inst._zod.parse = (payload, _ctx) => {
+        const input = payload.value;
+        if (values.has(input)) {
+            return payload;
+        }
+        payload.issues.push({
+            code: "invalid_value",
+            values: def.values,
             input,
             inst,
         });
@@ -46248,6 +46368,53 @@ const enumProcessor = (schema, _ctx, json, _params) => {
         json.type = "string";
     json.enum = values;
 };
+const literalProcessor = (schema, ctx, json, params) => {
+    const def = schema._zod.def;
+    // a literal with no values accepts nothing, same as z.never()
+    if (def.values.length === 0) {
+        json.not = {};
+        return;
+    }
+    const vals = [];
+    for (const val of def.values) {
+        if (val === undefined) {
+            // a custom schema replaces the whole literal, so there is nothing left to accumulate
+            if (handleUnrepresentable(schema, ctx, json, params, "Literal `undefined` cannot be represented in JSON Schema"))
+                return;
+            // otherwise do not add to vals
+        }
+        else if (typeof val === "bigint") {
+            if (handleUnrepresentable(schema, ctx, json, params, "BigInt literals cannot be represented in JSON Schema"))
+                return;
+            vals.push(Number(val));
+        }
+        else {
+            vals.push(val);
+        }
+    }
+    if (vals.length === 0) ;
+    else if (vals.length === 1) {
+        const val = vals[0];
+        json.type = val === null ? "null" : typeof val;
+        if (ctx.target === "draft-04" || ctx.target === "openapi-3.0") {
+            json.enum = [val];
+        }
+        else {
+            json.const = val;
+        }
+    }
+    else {
+        if (vals.every((v) => typeof v === "number"))
+            json.type = "number";
+        if (vals.every((v) => typeof v === "string"))
+            json.type = "string";
+        if (vals.every((v) => typeof v === "boolean"))
+            json.type = "boolean";
+        if (vals.every((v) => v === null))
+            json.type = "null";
+        json.enum = vals;
+    }
+};
 const customProcessor = (schema, ctx, json, params) => {
     handleUnrepresentable(schema, ctx, json, params, "Custom types cannot be represented in JSON Schema");
 };
@@ -47301,6 +47468,19 @@ function union(options, params) {
         ...normalizeParams(params),
     });
 }
+const ZodDiscriminatedUnion = /*@__PURE__*/ $constructor("ZodDiscriminatedUnion", (inst, def) => {
+    ZodUnion.init(inst, def);
+    $ZodDiscriminatedUnion.init(inst, def);
+});
+function discriminatedUnion(discriminator, options, params) {
+    // const [options, params] = args;
+    return new ZodDiscriminatedUnion({
+        type: "union",
+        options: options,
+        discriminator,
+        ...normalizeParams(params),
+    });
+}
 const ZodIntersection = /*@__PURE__*/ $constructor("ZodIntersection", (inst, def) => {
     $ZodIntersection.init(inst, def);
     ZodType.init(inst, def);
@@ -47384,6 +47564,27 @@ function _enum(values, params) {
     return new ZodEnum({
         type: "enum",
         entries,
+        ...normalizeParams(params),
+    });
+}
+const ZodLiteral = /*@__PURE__*/ $constructor("ZodLiteral", (inst, def) => {
+    $ZodLiteral.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => literalProcessor(inst, ctx, json, params);
+    inst.values = new Set(def.values);
+    Object.defineProperty(inst, "value", {
+        get() {
+            if (def.values.length > 1) {
+                throw new Error("This schema contains multiple valid literal values. Use `.values` instead.");
+            }
+            return def.values[0];
+        },
+    });
+});
+function literal(value, params) {
+    return new ZodLiteral({
+        type: "literal",
+        values: Array.isArray(value) ? value : [value],
         ...normalizeParams(params),
     });
 }
@@ -47564,21 +47765,78 @@ function superRefine(fn, params) {
     return _superRefine(fn, params);
 }
 
-object({
+const itemFields = {
     pk: string(),
     sk: string(),
     appPath: string(),
     jobKey: string(),
-    jobStatus: _enum(['claimed', 'running', 'success']),
     commitTs: number(),
     commitHash: string(),
-    runId: string().optional(),
     ttl: number(),
+};
+const heldItemFields = { ...itemFields, runId: string().optional() };
+const failureFields = {
+    failureCount: number().int().positive(),
+    lastFailedAt: number(),
+};
+// The part of a failure item that counts the failures of one commit.
+object({
+    commitTs: itemFields.commitTs,
+    commitHash: itemFields.commitHash,
+    ...failureFields,
 });
+discriminatedUnion('jobStatus', [
+    object({ ...heldItemFields, jobStatus: literal('claimed') }),
+    object({ ...heldItemFields, jobStatus: literal('running') }),
+    object({ ...heldItemFields, jobStatus: literal('success') }),
+    object({
+        ...itemFields,
+        jobStatus: literal('failure'),
+        ...failureFields,
+    }),
+]);
 const stateKey = (job, jobStatus) => ({
     pk: `STATE#${job.context.dedupe_key}`,
     sk: `${job.context.app_path}#${job.context.job_key}#${jobStatus}`,
 });
+// Matched by name so a second bundled copy of the SDK cannot defeat instanceof.
+const isConditionalCheckFailed = (err) => err instanceof Error && err.name === 'ConditionalCheckFailedException';
+
+const parseDuration = (duration) => {
+    const regex = /(\d+)(\D+)/g;
+    let matches;
+    let totalSeconds = 0;
+    let lastIndex = 0;
+    do {
+        matches = regex.exec(duration);
+        if (matches?.[1] && matches[2]) {
+            const value = Number(matches[1]);
+            const unit = matches[2];
+            switch (unit) {
+                case 'd':
+                    totalSeconds += value * 60 * 60 * 24;
+                    break;
+                case 'h':
+                    totalSeconds += value * 60 * 60;
+                    break;
+                case 'm':
+                    totalSeconds += value * 60;
+                    break;
+                case 's':
+                    totalSeconds += value;
+                    break;
+                default:
+                    throw new Error(`Invalid unit: ${unit}`);
+            }
+            lastIndex = regex.lastIndex;
+        }
+    } while (matches !== null);
+    if (lastIndex !== duration.length) {
+        throw new Error(`Invalid format: ${duration}`);
+    }
+    return totalSeconds;
+};
+
 const getRunId = (env = process.env) => {
     const runId = env.GITHUB_RUN_ID;
     if (!runId) {
@@ -47586,8 +47844,6 @@ const getRunId = (env = process.env) => {
     }
     return runId;
 };
-// Matched by name so a second bundled copy of the SDK cannot defeat instanceof.
-const isConditionalCheckFailed = (err) => err instanceof Error && err.name === 'ConditionalCheckFailedException';
 const acquireState = async ({ docClient, table, job, jobStatus, runId, now, ttlSeconds, }) => {
     const item = {
         ...stateKey(job, jobStatus),
@@ -47630,40 +47886,6 @@ const acquireState = async ({ docClient, table, job, jobStatus, runId, now, ttlS
             },
         };
     }
-};
-const parseDuration = (duration) => {
-    const regex = /(\d+)(\D+)/g;
-    let matches;
-    let totalSeconds = 0;
-    let lastIndex = 0;
-    do {
-        matches = regex.exec(duration);
-        if (matches?.[1] && matches[2]) {
-            const value = Number(matches[1]);
-            const unit = matches[2];
-            switch (unit) {
-                case 'd':
-                    totalSeconds += value * 60 * 60 * 24;
-                    break;
-                case 'h':
-                    totalSeconds += value * 60 * 60;
-                    break;
-                case 'm':
-                    totalSeconds += value * 60;
-                    break;
-                case 's':
-                    totalSeconds += value;
-                    break;
-                default:
-                    throw new Error(`Invalid unit: ${unit}`);
-            }
-            lastIndex = regex.lastIndex;
-        }
-    } while (matches !== null);
-    if (lastIndex !== duration.length) {
-        throw new Error(`Invalid format: ${duration}`);
-    }
-    return totalSeconds;
 };
 
 // Metadata schema - completely flexible

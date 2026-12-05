@@ -1,8 +1,8 @@
 import * as os from 'os';
-import os__default, { tmpdir } from 'os';
+import os__default, { EOL, tmpdir } from 'os';
 import * as crypto$1 from 'crypto';
 import * as fs from 'fs';
-import { promises, readFileSync, mkdirSync, writeFileSync } from 'fs';
+import { promises, constants as constants$5, readFileSync, mkdirSync, writeFileSync } from 'fs';
 import { join as join$1 } from 'path';
 import http from 'http';
 import https from 'https';
@@ -28649,7 +28649,7 @@ var MediaTypes;
     });
 };
 
-(undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
+var __awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
     function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
     return new (P || (P = Promise))(function (resolve, reject) {
         function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
@@ -28659,6 +28659,268 @@ var MediaTypes;
     });
 };
 const { access, appendFile, writeFile: writeFile$1 } = promises;
+const SUMMARY_ENV_VAR = 'GITHUB_STEP_SUMMARY';
+class Summary {
+    constructor() {
+        this._buffer = '';
+    }
+    /**
+     * Finds the summary file path from the environment, rejects if env var is not found or file does not exist
+     * Also checks r/w permissions.
+     *
+     * @returns step summary file path
+     */
+    filePath() {
+        return __awaiter(this, void 0, void 0, function* () {
+            if (this._filePath) {
+                return this._filePath;
+            }
+            const pathFromEnv = process.env[SUMMARY_ENV_VAR];
+            if (!pathFromEnv) {
+                throw new Error(`Unable to find environment variable for $${SUMMARY_ENV_VAR}. Check if your runtime environment supports job summaries.`);
+            }
+            try {
+                yield access(pathFromEnv, constants$5.R_OK | constants$5.W_OK);
+            }
+            catch (_a) {
+                throw new Error(`Unable to access summary file: '${pathFromEnv}'. Check if the file has correct read/write permissions.`);
+            }
+            this._filePath = pathFromEnv;
+            return this._filePath;
+        });
+    }
+    /**
+     * Wraps content in an HTML tag, adding any HTML attributes
+     *
+     * @param {string} tag HTML tag to wrap
+     * @param {string | null} content content within the tag
+     * @param {[attribute: string]: string} attrs key-value list of HTML attributes to add
+     *
+     * @returns {string} content wrapped in HTML element
+     */
+    wrap(tag, content, attrs = {}) {
+        const htmlAttrs = Object.entries(attrs)
+            .map(([key, value]) => ` ${key}="${value}"`)
+            .join('');
+        if (!content) {
+            return `<${tag}${htmlAttrs}>`;
+        }
+        return `<${tag}${htmlAttrs}>${content}</${tag}>`;
+    }
+    /**
+     * Writes text in the buffer to the summary buffer file and empties buffer. Will append by default.
+     *
+     * @param {SummaryWriteOptions} [options] (optional) options for write operation
+     *
+     * @returns {Promise<Summary>} summary instance
+     */
+    write(options) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const overwrite = !!(options === null || options === void 0 ? void 0 : options.overwrite);
+            const filePath = yield this.filePath();
+            const writeFunc = overwrite ? writeFile$1 : appendFile;
+            yield writeFunc(filePath, this._buffer, { encoding: 'utf8' });
+            return this.emptyBuffer();
+        });
+    }
+    /**
+     * Clears the summary buffer and wipes the summary file
+     *
+     * @returns {Summary} summary instance
+     */
+    clear() {
+        return __awaiter(this, void 0, void 0, function* () {
+            return this.emptyBuffer().write({ overwrite: true });
+        });
+    }
+    /**
+     * Returns the current summary buffer as a string
+     *
+     * @returns {string} string of summary buffer
+     */
+    stringify() {
+        return this._buffer;
+    }
+    /**
+     * If the summary buffer is empty
+     *
+     * @returns {boolen} true if the buffer is empty
+     */
+    isEmptyBuffer() {
+        return this._buffer.length === 0;
+    }
+    /**
+     * Resets the summary buffer without writing to summary file
+     *
+     * @returns {Summary} summary instance
+     */
+    emptyBuffer() {
+        this._buffer = '';
+        return this;
+    }
+    /**
+     * Adds raw text to the summary buffer
+     *
+     * @param {string} text content to add
+     * @param {boolean} [addEOL=false] (optional) append an EOL to the raw text (default: false)
+     *
+     * @returns {Summary} summary instance
+     */
+    addRaw(text, addEOL = false) {
+        this._buffer += text;
+        return addEOL ? this.addEOL() : this;
+    }
+    /**
+     * Adds the operating system-specific end-of-line marker to the buffer
+     *
+     * @returns {Summary} summary instance
+     */
+    addEOL() {
+        return this.addRaw(EOL);
+    }
+    /**
+     * Adds an HTML codeblock to the summary buffer
+     *
+     * @param {string} code content to render within fenced code block
+     * @param {string} lang (optional) language to syntax highlight code
+     *
+     * @returns {Summary} summary instance
+     */
+    addCodeBlock(code, lang) {
+        const attrs = Object.assign({}, (lang && { lang }));
+        const element = this.wrap('pre', this.wrap('code', code), attrs);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML list to the summary buffer
+     *
+     * @param {string[]} items list of items to render
+     * @param {boolean} [ordered=false] (optional) if the rendered list should be ordered or not (default: false)
+     *
+     * @returns {Summary} summary instance
+     */
+    addList(items, ordered = false) {
+        const tag = ordered ? 'ol' : 'ul';
+        const listItems = items.map(item => this.wrap('li', item)).join('');
+        const element = this.wrap(tag, listItems);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML table to the summary buffer
+     *
+     * @param {SummaryTableCell[]} rows table rows
+     *
+     * @returns {Summary} summary instance
+     */
+    addTable(rows) {
+        const tableBody = rows
+            .map(row => {
+            const cells = row
+                .map(cell => {
+                if (typeof cell === 'string') {
+                    return this.wrap('td', cell);
+                }
+                const { header, data, colspan, rowspan } = cell;
+                const tag = header ? 'th' : 'td';
+                const attrs = Object.assign(Object.assign({}, (colspan && { colspan })), (rowspan && { rowspan }));
+                return this.wrap(tag, data, attrs);
+            })
+                .join('');
+            return this.wrap('tr', cells);
+        })
+            .join('');
+        const element = this.wrap('table', tableBody);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds a collapsable HTML details element to the summary buffer
+     *
+     * @param {string} label text for the closed state
+     * @param {string} content collapsable content
+     *
+     * @returns {Summary} summary instance
+     */
+    addDetails(label, content) {
+        const element = this.wrap('details', this.wrap('summary', label) + content);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML image tag to the summary buffer
+     *
+     * @param {string} src path to the image you to embed
+     * @param {string} alt text description of the image
+     * @param {SummaryImageOptions} options (optional) addition image attributes
+     *
+     * @returns {Summary} summary instance
+     */
+    addImage(src, alt, options) {
+        const { width, height } = options || {};
+        const attrs = Object.assign(Object.assign({}, (width && { width })), (height && { height }));
+        const element = this.wrap('img', null, Object.assign({ src, alt }, attrs));
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML section heading element
+     *
+     * @param {string} text heading text
+     * @param {number | string} [level=1] (optional) the heading level, default: 1
+     *
+     * @returns {Summary} summary instance
+     */
+    addHeading(text, level) {
+        const tag = `h${level}`;
+        const allowedTag = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].includes(tag)
+            ? tag
+            : 'h1';
+        const element = this.wrap(allowedTag, text);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML thematic break (<hr>) to the summary buffer
+     *
+     * @returns {Summary} summary instance
+     */
+    addSeparator() {
+        const element = this.wrap('hr', null);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML line break (<br>) to the summary buffer
+     *
+     * @returns {Summary} summary instance
+     */
+    addBreak() {
+        const element = this.wrap('br', null);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML blockquote to the summary buffer
+     *
+     * @param {string} text quote text
+     * @param {string} cite (optional) citation url
+     *
+     * @returns {Summary} summary instance
+     */
+    addQuote(text, cite) {
+        const attrs = Object.assign({}, (cite && { cite }));
+        const element = this.wrap('blockquote', text, attrs);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML anchor tag to the summary buffer
+     *
+     * @param {string} text link text/content
+     * @param {string} href hyperlink
+     *
+     * @returns {Summary} summary instance
+     */
+    addLink(text, href) {
+        const element = this.wrap('a', text, { href });
+        return this.addRaw(element).addEOL();
+    }
+}
+const _summary = new Summary();
+const summary = _summary;
 
 (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
     function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
@@ -28814,6 +29076,14 @@ function error$1(message, properties = {}) {
  */
 function warning(message, properties = {}) {
     issueCommand('warning', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
+}
+/**
+ * Adds a notice issue
+ * @param message notice issue message. Errors will be converted to string via toString()
+ * @param properties optional properties to add to the annotation.
+ */
+function notice(message, properties = {}) {
+    issueCommand('notice', toCommandProperties(properties), message instanceof Error ? message.toString() : message);
 }
 /**
  * Writes info to log with console.log.
@@ -43943,6 +44213,99 @@ const $ZodUnion = /*@__PURE__*/ $constructor("$ZodUnion", (inst, def) => {
         });
     };
 });
+function discriminatorMap(def) {
+    const map = new Map();
+    for (const option of def.options) {
+        const values = option._zod.propValues?.[def.discriminator];
+        if (!values || values.size === 0)
+            throw new Error(`Invalid discriminated union option at index "${def.options.indexOf(option)}"`);
+        for (const value of values) {
+            if (map.has(value)) {
+                if (value !== undefined)
+                    throw new Error(`Duplicate discriminator value "${String(value)}"`);
+                // keep the collision marked so a later member cannot reclaim it
+                map.set(value, null);
+            }
+            else {
+                map.set(value, option);
+            }
+        }
+    }
+    return map;
+}
+const $ZodDiscriminatedUnion = 
+/*@__PURE__*/
+$constructor("$ZodDiscriminatedUnion", (inst, def) => {
+    def.inclusive = false;
+    $ZodUnion.init(inst, def);
+    const _super = inst._zod.parse;
+    defineLazyInternal(inst, "propValues", (zod) => {
+        const propValues = {};
+        let undefinedCount = 0;
+        for (const option of zod.def.options) {
+            const pv = option._zod.propValues;
+            if (!pv || Object.keys(pv).length === 0)
+                throw new Error(`Invalid discriminated union option at index "${zod.def.options.indexOf(option)}"`);
+            if (pv[zod.def.discriminator]?.has(undefined))
+                undefinedCount++;
+            for (const [k, v] of Object.entries(pv)) {
+                if (!Object.prototype.hasOwnProperty.call(propValues, k)) {
+                    assignProp(propValues, k, new Set());
+                }
+                for (const val of v) {
+                    propValues[k].add(val);
+                }
+            }
+        }
+        if (!zod.def.unionFallback && undefinedCount > 1)
+            propValues[zod.def.discriminator]?.delete(undefined);
+        return propValues;
+    });
+    // Checked now rather than in the lookup map below, so an option that lacks the discriminator fails at the `discriminatedUnion` call instead of on the first object parsed. Options whose shape cannot be enumerated without resolving it — pipes and lazies — are left to the map.
+    def.options.forEach((option, i) => {
+        const propShape = rawShape(option._zod.def);
+        if (propShape && !Object.prototype.hasOwnProperty.call(propShape, def.discriminator)) {
+            throw new Error(`Invalid discriminated union option at index "${i}"`);
+        }
+    });
+    const disc = cached(() => discriminatorMap(def));
+    inst._zod.parse = (payload, ctx) => {
+        const input = payload.value;
+        if (!isObject(input)) {
+            payload.issues.push({
+                code: "invalid_type",
+                expected: "object",
+                input,
+                inst,
+            });
+            return payload;
+        }
+        const value = input?.[def.discriminator];
+        const opt = disc.value.get(value);
+        // forward metadata cannot choose an encoder for an absent tag
+        if (opt && (value !== undefined || ctx.direction !== "backward")) {
+            return opt._zod.run(payload, ctx);
+        }
+        // Fall back to union matching when the fast discriminator path fails:
+        // - explicitly enabled via unionFallback, or
+        // - during backward direction (encode), since codec-based discriminators have different values in forward vs backward directions
+        if (def.unionFallback || ctx.direction === "backward") {
+            return _super(payload, ctx);
+        }
+        // no matching discriminator
+        payload.issues.push({
+            code: "invalid_union",
+            errors: [],
+            note: "No matching discriminator",
+            discriminator: def.discriminator,
+            options: Array.from(disc.value.keys()).filter((value) => disc.value.get(value) !== null),
+            input,
+            path: [def.discriminator],
+            inst,
+        });
+        return payload;
+    };
+});
 const $ZodIntersection = /*@__PURE__*/ $constructor("$ZodIntersection", (inst, def) => {
     $ZodType.init(inst, def);
     inst._zod.parse = (payload, ctx) => {
@@ -44251,6 +44614,33 @@ const $ZodEnum = /*@__PURE__*/ $constructor("$ZodEnum", (inst, def) => {
         payload.issues.push({
             code: "invalid_value",
             values,
+            input,
+            inst,
+        });
+        return payload;
+    };
+});
+const $ZodLiteral = /*@__PURE__*/ $constructor("$ZodLiteral", (inst, def) => {
+    $ZodType.init(inst, def);
+    const values = new Set(def.values);
+    inst._zod.values = values;
+    defineLazyInternal(inst, "pattern", (zod) => {
+        const vals = zod.def.values;
+        // unmatchable fallback, RE2-safe: an empty alternation would compile to /^()$/, which matches ""
+        return new RegExp(vals.length
+            ? `^(${vals
+                .map((o) => typeof o === "string" ? escapeRegex(o) : o ? escapeRegex(o.toString()) : String(o))
+                .join("|")})$`
+            : "^[^\\s\\S]$");
+    });
+    inst._zod.parse = (payload, _ctx) => {
+        const input = payload.value;
+        if (values.has(input)) {
+            return payload;
+        }
+        payload.issues.push({
+            code: "invalid_value",
+            values: def.values,
             input,
             inst,
         });
@@ -46385,6 +46775,53 @@ const enumProcessor = (schema, _ctx, json, _params) => {
         json.type = "string";
     json.enum = values;
 };
+const literalProcessor = (schema, ctx, json, params) => {
+    const def = schema._zod.def;
+    // a literal with no values accepts nothing, same as z.never()
+    if (def.values.length === 0) {
+        json.not = {};
+        return;
+    }
+    const vals = [];
+    for (const val of def.values) {
+        if (val === undefined) {
+            // a custom schema replaces the whole literal, so there is nothing left to accumulate
+            if (handleUnrepresentable(schema, ctx, json, params, "Literal `undefined` cannot be represented in JSON Schema"))
+                return;
+            // otherwise do not add to vals
+        }
+        else if (typeof val === "bigint") {
+            if (handleUnrepresentable(schema, ctx, json, params, "BigInt literals cannot be represented in JSON Schema"))
+                return;
+            vals.push(Number(val));
+        }
+        else {
+            vals.push(val);
+        }
+    }
+    if (vals.length === 0) ;
+    else if (vals.length === 1) {
+        const val = vals[0];
+        json.type = val === null ? "null" : typeof val;
+        if (ctx.target === "draft-04" || ctx.target === "openapi-3.0") {
+            json.enum = [val];
+        }
+        else {
+            json.const = val;
+        }
+    }
+    else {
+        if (vals.every((v) => typeof v === "number"))
+            json.type = "number";
+        if (vals.every((v) => typeof v === "string"))
+            json.type = "string";
+        if (vals.every((v) => typeof v === "boolean"))
+            json.type = "boolean";
+        if (vals.every((v) => v === null))
+            json.type = "null";
+        json.enum = vals;
+    }
+};
 const customProcessor = (schema, ctx, json, params) => {
     handleUnrepresentable(schema, ctx, json, params, "Custom types cannot be represented in JSON Schema");
 };
@@ -47438,6 +47875,19 @@ function union(options, params) {
         ...normalizeParams(params),
     });
 }
+const ZodDiscriminatedUnion = /*@__PURE__*/ $constructor("ZodDiscriminatedUnion", (inst, def) => {
+    ZodUnion.init(inst, def);
+    $ZodDiscriminatedUnion.init(inst, def);
+});
+function discriminatedUnion(discriminator, options, params) {
+    // const [options, params] = args;
+    return new ZodDiscriminatedUnion({
+        type: "union",
+        options: options,
+        discriminator,
+        ...normalizeParams(params),
+    });
+}
 const ZodIntersection = /*@__PURE__*/ $constructor("ZodIntersection", (inst, def) => {
     $ZodIntersection.init(inst, def);
     ZodType.init(inst, def);
@@ -47521,6 +47971,27 @@ function _enum(values, params) {
     return new ZodEnum({
         type: "enum",
         entries,
+        ...normalizeParams(params),
+    });
+}
+const ZodLiteral = /*@__PURE__*/ $constructor("ZodLiteral", (inst, def) => {
+    $ZodLiteral.init(inst, def);
+    ZodType.init(inst, def);
+    inst._zod.processJSONSchema = (ctx, json, params) => literalProcessor(inst, ctx, json, params);
+    inst.values = new Set(def.values);
+    Object.defineProperty(inst, "value", {
+        get() {
+            if (def.values.length > 1) {
+                throw new Error("This schema contains multiple valid literal values. Use `.values` instead.");
+            }
+            return def.values[0];
+        },
+    });
+});
+function literal(value, params) {
+    return new ZodLiteral({
+        type: "literal",
+        values: Array.isArray(value) ? value : [value],
         ...normalizeParams(params),
     });
 }
@@ -47701,21 +48172,138 @@ function superRefine(fn, params) {
     return _superRefine(fn, params);
 }
 
-const StateItemSchema = object({
+const itemFields = {
     pk: string(),
     sk: string(),
     appPath: string(),
     jobKey: string(),
-    jobStatus: _enum(['claimed', 'running', 'success']),
     commitTs: number(),
     commitHash: string(),
-    runId: string().optional(),
     ttl: number(),
+};
+const heldItemFields = { ...itemFields, runId: string().optional() };
+const failureFields = {
+    failureCount: number().int().positive(),
+    lastFailedAt: number(),
+};
+// The part of a failure item that counts the failures of one commit.
+object({
+    commitTs: itemFields.commitTs,
+    commitHash: itemFields.commitHash,
+    ...failureFields,
 });
+const StateItemSchema = discriminatedUnion('jobStatus', [
+    object({ ...heldItemFields, jobStatus: literal('claimed') }),
+    object({ ...heldItemFields, jobStatus: literal('running') }),
+    object({ ...heldItemFields, jobStatus: literal('success') }),
+    object({
+        ...itemFields,
+        jobStatus: literal('failure'),
+        ...failureFields,
+    }),
+]);
+const isJobStatus = (value) => StateItemSchema.options.some(o => o.shape.jobStatus.value === value);
 const stateKey = (job, jobStatus) => ({
     pk: `STATE#${job.context.dedupe_key}`,
     sk: `${job.context.app_path}#${job.context.job_key}#${jobStatus}`,
 });
+// Matched by name so a second bundled copy of the SDK cannot defeat instanceof.
+const isConditionalCheckFailed = (err) => err instanceof Error && err.name === 'ConditionalCheckFailedException';
+
+const isSameCommit = (job, state) => state.commitTs === job.context.last_commit.timestamp &&
+    state.commitHash === job.context.last_commit.hash;
+const decideJob = ({ job, states: { success, running, failure }, runId, now, cap, capped, }) => {
+    const commitTs = job.context.last_commit.timestamp;
+    if (success && success.commitTs >= commitTs) {
+        return { kind: 'skip', reason: 'success' };
+    }
+    if (running &&
+        running.runId !== runId &&
+        (running.commitTs > commitTs ||
+            (running.commitTs === commitTs && running.ttl >= now))) {
+        return { kind: 'skip', reason: 'running', holder: running };
+    }
+    if (cap &&
+        capped &&
+        commitTs !== 0 &&
+        failure &&
+        isSameCommit(job, failure) &&
+        failure.failureCount >= cap.maxFailures &&
+        now - failure.lastFailedAt < cap.cooldownSeconds) {
+        return {
+            kind: 'hold',
+            failureCount: failure.failureCount,
+            lastFailedAt: failure.lastFailedAt,
+            retryAt: failure.lastFailedAt + cap.cooldownSeconds,
+        };
+    }
+    return { kind: 'claim' };
+};
+
+const parseDuration = (duration) => {
+    const regex = /(\d+)(\D+)/g;
+    let matches;
+    let totalSeconds = 0;
+    let lastIndex = 0;
+    do {
+        matches = regex.exec(duration);
+        if (matches?.[1] && matches[2]) {
+            const value = Number(matches[1]);
+            const unit = matches[2];
+            switch (unit) {
+                case 'd':
+                    totalSeconds += value * 60 * 60 * 24;
+                    break;
+                case 'h':
+                    totalSeconds += value * 60 * 60;
+                    break;
+                case 'm':
+                    totalSeconds += value * 60;
+                    break;
+                case 's':
+                    totalSeconds += value;
+                    break;
+                default:
+                    throw new Error(`Invalid unit: ${unit}`);
+            }
+            lastIndex = regex.lastIndex;
+        }
+    } while (matches !== null);
+    if (lastIndex !== duration.length) {
+        throw new Error(`Invalid format: ${duration}`);
+    }
+    return totalSeconds;
+};
+
+const DEFAULT_COOLDOWN_SECONDS = 2 * 60 * 60;
+// Returns undefined for no cap, which keeps the filter's behaviour unchanged.
+const parseFailureCap = (maxFailuresInput, cooldownInput) => {
+    if (maxFailuresInput === '') {
+        if (cooldownInput !== '') {
+            throw new Error('failure-cooldown is set without max-failures. Set max-failures to hold jobs that keep failing, or leave failure-cooldown empty');
+        }
+        return undefined;
+    }
+    const maxFailures = Number(maxFailuresInput);
+    if (!/^\d+$/.test(maxFailuresInput) ||
+        !Number.isSafeInteger(maxFailures) ||
+        maxFailures < 1) {
+        throw new Error(`max-failures must be a positive integer, got "${maxFailuresInput}". Leave it empty for no cap`);
+    }
+    if (cooldownInput === '') {
+        return { maxFailures, cooldownSeconds: DEFAULT_COOLDOWN_SECONDS };
+    }
+    const cooldownSeconds = parseDuration(cooldownInput);
+    if (cooldownSeconds <= 0) {
+        throw new Error(`failure-cooldown must be longer than zero, got "${cooldownInput}"`);
+    }
+    return { maxFailures, cooldownSeconds };
+};
+// Only the first attempt of a push or scheduled run holds jobs. Pull requests,
+// manual runs and re-runs always build.
+const isCappedRun = (env = process.env) => (env.GITHUB_EVENT_NAME === 'push' || env.GITHUB_EVENT_NAME === 'schedule') &&
+    env.GITHUB_RUN_ATTEMPT === '1';
+
 const getRunId = (env = process.env) => {
     const runId = env.GITHUB_RUN_ID;
     if (!runId) {
@@ -47723,8 +48311,6 @@ const getRunId = (env = process.env) => {
     }
     return runId;
 };
-// Matched by name so a second bundled copy of the SDK cannot defeat instanceof.
-const isConditionalCheckFailed = (err) => err instanceof Error && err.name === 'ConditionalCheckFailedException';
 const acquireState = async ({ docClient, table, job, jobStatus, runId, now, ttlSeconds, }) => {
     const item = {
         ...stateKey(job, jobStatus),
@@ -47767,40 +48353,6 @@ const acquireState = async ({ docClient, table, job, jobStatus, runId, now, ttlS
             },
         };
     }
-};
-const parseDuration = (duration) => {
-    const regex = /(\d+)(\D+)/g;
-    let matches;
-    let totalSeconds = 0;
-    let lastIndex = 0;
-    do {
-        matches = regex.exec(duration);
-        if (matches?.[1] && matches[2]) {
-            const value = Number(matches[1]);
-            const unit = matches[2];
-            switch (unit) {
-                case 'd':
-                    totalSeconds += value * 60 * 60 * 24;
-                    break;
-                case 'h':
-                    totalSeconds += value * 60 * 60;
-                    break;
-                case 'm':
-                    totalSeconds += value * 60;
-                    break;
-                case 's':
-                    totalSeconds += value;
-                    break;
-                default:
-                    throw new Error(`Invalid unit: ${unit}`);
-            }
-            lastIndex = regex.lastIndex;
-        }
-    } while (matches !== null);
-    if (lastIndex !== duration.length) {
-        throw new Error(`Invalid format: ${duration}`);
-    }
-    return totalSeconds;
 };
 
 // Metadata schema - completely flexible
@@ -47917,37 +48469,37 @@ const writeJobsResultFile = (resultJson, env) => {
     return resultFile;
 };
 
-const run = async ({ docClient, table, jobs, runId, now, ttlSeconds, }) => {
+const BUILD_HELD_JOB_NOW = '"Re-run all jobs" or a manual run builds it now. "Re-run failed jobs" does not.';
+const run = async ({ docClient, table, jobs, runId, now, ttlSeconds, cap, capped, }) => {
     const firstJob = jobs[0];
     if (!firstJob) {
-        return jobs;
+        return { jobs, held: [] };
     }
-    const res = await docClient.send(new QueryCommand({
-        TableName: table,
-        ConsistentRead: true,
-        KeyConditionExpression: 'pk = :pk',
-        ExpressionAttributeValues: {
-            ':pk': `STATE#${firstJob.context.dedupe_key}`,
-        },
-    }));
-    const { successTimestamps, runningStates } = toStates(res.Items ?? []);
+    const states = toStates(await queryAll(docClient, table, `STATE#${firstJob.context.dedupe_key}`));
+    const held = [];
     const unfinishedJobs = jobs.filter(job => {
-        const successTs = successTimestamps.get(`${job.context.app_path}#${job.context.job_key}`);
-        if (successTs !== undefined &&
-            successTs >= job.context.last_commit.timestamp) {
-            info(`${job.context.label}: ${job.context.last_commit.hash}: Skip: Job is already in success state`);
+        const decision = decideJob({
+            job,
+            states: states.get(jobStatesKey(job)) ?? {},
+            runId,
+            now,
+            cap,
+            capped,
+        });
+        const prefix = `${job.context.label}: ${job.context.last_commit.hash}`;
+        if (decision.kind === 'claim') {
+            return true;
+        }
+        if (decision.kind === 'skip') {
+            info(decision.reason === 'success'
+                ? `${prefix}: Skip: Job is already in success state`
+                : `${prefix}: Skip: Job is already running in run ${decision.holder?.runId ?? '(unknown)'} for commit ${decision.holder?.commitHash}`);
             return false;
         }
-        const running = runningStates.get(`${job.context.app_path}#${job.context.job_key}`);
-        if (running &&
-            running.runId !== runId &&
-            (running.commitTs > job.context.last_commit.timestamp ||
-                (running.commitTs === job.context.last_commit.timestamp &&
-                    running.ttl >= now))) {
-            info(`${job.context.label}: ${job.context.last_commit.hash}: Skip: Job is already running in run ${running.runId ?? '(unknown)'} for commit ${running.commitHash}`);
-            return false;
-        }
-        return true;
+        const { failureCount, lastFailedAt, retryAt } = decision;
+        held.push({ job, failureCount, lastFailedAt, retryAt });
+        notice(`${prefix}: Held: Job has failed ${failureCount} times on this commit. A push or scheduled run tries it again after ${toIsoString(retryAt)}. ${BUILD_HELD_JOB_NOW}`);
+        return false;
     });
     const claimedJobs = await Promise.all(unfinishedJobs.map(async (job) => {
         const claim = await acquireState({
@@ -47965,26 +48517,77 @@ const run = async ({ docClient, table, jobs, runId, now, ttlSeconds, }) => {
         }
         return job;
     }));
-    return claimedJobs.filter(job => job !== undefined);
+    return { jobs: claimedJobs.filter(job => job !== undefined), held };
 };
+const toIsoString = (epochSeconds) => new Date(epochSeconds * 1000).toISOString();
+const queryAll = async (docClient, table, pk) => {
+    const items = [];
+    let exclusiveStartKey;
+    do {
+        const res = await docClient.send(new QueryCommand({
+            TableName: table,
+            ConsistentRead: true,
+            KeyConditionExpression: 'pk = :pk',
+            ExpressionAttributeValues: { ':pk': pk },
+            ExclusiveStartKey: exclusiveStartKey,
+        }));
+        items.push(...(res.Items ?? []));
+        exclusiveStartKey = res.LastEvaluatedKey;
+    } while (exclusiveStartKey);
+    return items;
+};
+const jobStatesKey = (job) => `${job.context.app_path}#${job.context.job_key}`;
 const toStates = (items) => {
-    const successTimestamps = new Map();
-    const runningStates = new Map();
+    const states = new Map();
     for (const item of items) {
+        // An item that a later version writes is not this version's to read.
+        if (typeof item.jobStatus === 'string' && !isJobStatus(item.jobStatus)) {
+            continue;
+        }
         const result = StateItemSchema.safeParse(item);
         if (!result.success) {
             warning(`Failed to parse state item: ${result.error}: ${JSON.stringify(item)}`);
             continue;
         }
         const key = `${result.data.appPath}#${result.data.jobKey}`;
-        if (result.data.jobStatus === 'success') {
-            successTimestamps.set(key, result.data.commitTs);
+        const jobStates = states.get(key) ?? {};
+        switch (result.data.jobStatus) {
+            case 'success':
+                jobStates.success = result.data;
+                break;
+            case 'running':
+                jobStates.running = result.data;
+                break;
+            case 'failure':
+                jobStates.failure = result.data;
+                break;
         }
-        if (result.data.jobStatus === 'running') {
-            runningStates.set(key, result.data);
-        }
+        states.set(key, jobStates);
     }
-    return { successTimestamps, runningStates };
+    return states;
+};
+
+// GitHub shows at most 10 annotations of one kind per step, so the summary
+// lists every held job.
+const writeHeldSummary = async (held) => {
+    await summary
+        .addHeading('Jobs held after repeated failures', 3)
+        .addTable([
+        [
+            { data: 'Job', header: true },
+            { data: 'Commit', header: true },
+            { data: 'Failures', header: true },
+            { data: 'Tried again after', header: true },
+        ],
+        ...held.map(({ job, failureCount, retryAt }) => [
+            job.context.label,
+            job.context.last_commit.hash,
+            String(failureCount),
+            toIsoString(retryAt),
+        ]),
+    ])
+        .addRaw(`A push or scheduled run tries each job again after the time shown. ${BUILD_HELD_JOB_NOW}`, true)
+        .write();
 };
 
 (async () => {
@@ -48000,15 +48603,21 @@ const toStates = (items) => {
         }
         const jobs = JobsSchema.parse(JSON.parse(jobsJson));
         const ttlSeconds = parseDuration(getInput('claim-ttl'));
+        const cap = parseFailureCap(getInput('max-failures'), getInput('failure-cooldown'));
         const runId = getRunId();
-        const result = await run({
+        const { jobs: result, held } = await run({
             docClient: DynamoDBDocumentClient.from(new DynamoDBClient({ region })),
             table,
             jobs,
             runId,
             now: Math.floor(Date.now() / 1000),
             ttlSeconds,
+            cap,
+            capped: isCappedRun(),
         });
+        if (held.length > 0) {
+            await writeHeldSummary(held);
+        }
         publishJobsResult({
             result,
             core: { setOutput, exportVariable, warning },
