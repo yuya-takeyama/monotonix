@@ -315,7 +315,10 @@ sequence:
 - A job held at time `t` is claimed by a capped run at `lastFailedAt +
 cooldown` or later, if nothing else skips it.
 - On one commit, capped runs start at most `maxFailures + 1 + floor(elapsed /
-cooldown)` builds.
+cooldown)` builds, counted from the last time a failure of another commit
+  with the same timestamp replaced the count. Two commits made in the same
+  second cannot be ordered, so a late failure of the older one starts the
+  count over; this costs extra builds and never holds a job for good.
 
 A prototype of this harness (length 7 over a smaller event set, 44 million
 sequences, about 2 seconds) caught each of these deliberate bugs with a
