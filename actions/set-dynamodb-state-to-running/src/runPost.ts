@@ -1,8 +1,9 @@
-import { info, notice } from '@actions/core';
+import { info, notice, warning } from '@actions/core';
 import { type DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
 import {
   type HeldStatus,
   isConditionalCheckFailed,
+  recordFailure,
   releaseState,
   StateItem,
   stateKey,
@@ -16,6 +17,7 @@ type runPostParam = {
   acquired: boolean;
   jobStatus: 'success' | 'failure' | 'cancelled';
   runId: string;
+  now: number;
   ttl: number;
 };
 export const runPost = async ({
@@ -25,11 +27,21 @@ export const runPost = async ({
   acquired,
   jobStatus,
   runId,
+  now,
   ttl,
 }: runPostParam): Promise<void> => {
   try {
     if (acquired && jobStatus === 'success') {
       await putSuccessState({ docClient, table, job, ttl });
+    }
+    // Recorded before the release, so a run that evaluates the job after this
+    // build has finished sees this failure.
+    if (
+      acquired &&
+      jobStatus === 'failure' &&
+      job.context.last_commit.timestamp !== 0
+    ) {
+      await recordFailureState({ docClient, table, job, now, ttl });
     }
   } finally {
     for (const heldStatus of ['running', 'claimed'] as const) {
@@ -71,6 +83,26 @@ const putSuccessState = async ({
     }
     notice(
       `${job.context.label}: A newer or the same commit is already in success state`,
+    );
+  }
+};
+
+const recordFailureState = async (
+  params: Pick<runPostParam, 'docClient' | 'table' | 'job' | 'now' | 'ttl'>,
+) => {
+  const { job } = params;
+  const result = await recordFailure(params);
+  if (result.recorded) {
+    info(
+      `${job.context.label}: Recorded failure ${result.state.failureCount} of commit ${job.context.last_commit.hash}`,
+    );
+  } else if (result.reason === 'newer-commit') {
+    info(
+      `${job.context.label}: Did not record the failure because the failure state already counts newer commit ${result.current?.commitHash}`,
+    );
+  } else {
+    warning(
+      `${job.context.label}: Could not record the failure of commit ${job.context.last_commit.hash} because other runs kept changing it`,
     );
   }
 };

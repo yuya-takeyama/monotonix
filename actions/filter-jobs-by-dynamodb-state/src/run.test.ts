@@ -6,7 +6,7 @@ import {
   testEndpoint,
 } from '@monotonix/dynamodb-common/testing';
 import type { Job } from '@monotonix/schema';
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { run } from './run';
 
 describe.skipIf(!testEndpoint)('run', () => {
@@ -21,7 +21,11 @@ describe.skipIf(!testEndpoint)('run', () => {
     await db.drop();
   });
 
-  const filter = (runId: string, jobs: Job[]) =>
+  const filterWith = (
+    runId: string,
+    jobs: Job[],
+    overrides: Partial<Parameters<typeof run>[0]> = {},
+  ) =>
     run({
       docClient: db.docClient,
       table: db.table,
@@ -29,7 +33,13 @@ describe.skipIf(!testEndpoint)('run', () => {
       runId,
       now,
       ttlSeconds: 3600,
+      cap: undefined,
+      capped: true,
+      ...overrides,
     });
+
+  const filter = async (runId: string, jobs: Job[]) =>
+    (await filterWith(runId, jobs)).jobs;
 
   const putSuccess = (job: Job, commitTs: number) =>
     db.docClient.send(
@@ -176,5 +186,127 @@ describe.skipIf(!testEndpoint)('run', () => {
 
     expect(await filter('run-b', [job])).toEqual([]);
     expect(await db.getState(job, 'claimed')).toBeUndefined();
+  });
+
+  describe('with a failure cap', () => {
+    const cap = { maxFailures: 2, cooldownSeconds: 7200 };
+    const job = buildJob({ commitTs: 1_700_000_000, commitHash: 'aaa' });
+    let output: string[];
+
+    beforeEach(() => {
+      output = [];
+      vi.spyOn(process.stdout, 'write').mockImplementation(chunk => {
+        output.push(String(chunk));
+        return true;
+      });
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    const putFailure = (
+      target: Job,
+      failureCount: number,
+      lastFailedAt: number,
+    ) =>
+      db.docClient.send(
+        new PutCommand({
+          TableName: db.table,
+          Item: {
+            ...stateKey(target, 'failure'),
+            appPath: target.context.app_path,
+            jobKey: target.context.job_key,
+            jobStatus: 'failure',
+            commitTs: target.context.last_commit.timestamp,
+            commitHash: target.context.last_commit.hash,
+            failureCount,
+            lastFailedAt,
+            ttl: now + 86400,
+          },
+        }),
+      );
+
+    test('drops a held job without claiming it and reports it with a notice', async () => {
+      const free = buildJob({ jobKey: 'build_dev' });
+      await putFailure(job, 2, now - 60);
+
+      expect(await filterWith('run-a', [job, free], { cap })).toEqual({
+        jobs: [free],
+        held: [
+          {
+            job,
+            failureCount: 2,
+            lastFailedAt: now - 60,
+            retryAt: now - 60 + 7200,
+          },
+        ],
+      });
+      expect(await db.getState(job, 'claimed')).toBeUndefined();
+      const notices = output.filter(line => line.startsWith('::notice::'));
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toContain('apps/web / build_prd');
+      expect(notices[0]).toContain('aaa');
+      expect(notices[0]).toContain(
+        new Date((now - 60 + 7200) * 1000).toISOString(),
+      );
+    });
+
+    test('claims a held job at the first capped run once the cooldown has passed since its last failure', async () => {
+      await putFailure(job, 2, now - 60);
+      await filterWith('run-a', [job], { cap });
+
+      expect(
+        await filterWith('run-b', [job], { cap, now: now - 60 + 7200 }),
+      ).toEqual({ jobs: [job], held: [] });
+      expect(await db.getState(job, 'claimed')).toMatchObject({
+        runId: 'run-b',
+      });
+    });
+
+    test('claims a held job in an uncapped run or without a cap', async () => {
+      const other = buildJob({
+        jobKey: 'build_dev',
+        commitTs: 1_700_000_000,
+        commitHash: 'aaa',
+      });
+      await putFailure(job, 2, now - 60);
+      await putFailure(other, 2, now - 60);
+
+      expect(await filterWith('run-a', [job], { cap, capped: false })).toEqual({
+        jobs: [job],
+        held: [],
+      });
+      expect(await filterWith('run-a', [other])).toEqual({
+        jobs: [other],
+        held: [],
+      });
+    });
+
+    test('reads states past the first page of the query', async () => {
+      // Three items of about 390 KB sort before the job's items and fill
+      // more than the 1 MB a query page holds. Their jobStatus is unknown
+      // to this version, so they are skipped without a warning.
+      for (const n of [1, 2, 3]) {
+        await db.docClient.send(
+          new PutCommand({
+            TableName: db.table,
+            Item: {
+              pk: stateKey(job, 'success').pk,
+              sk: `apps/aaa#padding${n}#future`,
+              jobStatus: 'future',
+              padding: 'x'.repeat(390_000),
+            },
+          }),
+        );
+      }
+      await putFailure(job, 2, now - 60);
+
+      expect(await filterWith('run-a', [job], { cap })).toMatchObject({
+        jobs: [],
+        held: [{ job, failureCount: 2 }],
+      });
+      expect(output.filter(line => line.startsWith('::warning::'))).toEqual([]);
+    });
   });
 });
