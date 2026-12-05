@@ -144,6 +144,7 @@ Each action follows this pattern:
 - `claimed`: Written by `filter-jobs-by-dynamodb-state` for each job it keeps. Decides which workflow run builds a commit
 - `running`: Written by `set-dynamodb-state-to-running` when the build job starts. Decides the order in which commits build
 - `success`: Job completed successfully
+- `failure`: Written by the post step of `set-dynamodb-state-to-running` when the job fails after taking the running state. Counts the failures of one commit (`failureCount`, `lastFailedAt`). `filter-jobs-by-dynamodb-state` holds the job with it when `max-failures` is set (`decideJob` in `@monotonix/dynamodb-common`)
 - Records include the commit SHA and timestamp for version comparison. `claimed` and `running` records also include the `runId` (`GITHUB_RUN_ID`) that holds them
 - `claimed` and `running` are written with the same conditional put (`acquireState` in `@monotonix/dynamodb-common`), and the post step of `set-dynamodb-state-to-running` deletes both when its own run holds them (`releaseState`)
 

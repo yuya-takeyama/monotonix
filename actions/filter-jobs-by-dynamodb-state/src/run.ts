@@ -1,14 +1,28 @@
-import { info, warning } from '@actions/core';
+import { info, notice, warning } from '@actions/core';
 import {
   type DynamoDBDocumentClient,
   QueryCommand,
+  type QueryCommandOutput,
 } from '@aws-sdk/lib-dynamodb';
 import {
   acquireState,
-  type StateItem,
+  decideJob,
+  type FailureCap,
+  isJobStatus,
+  type JobStates,
   StateItemSchema,
 } from '@monotonix/dynamodb-common';
-import { Jobs } from '@monotonix/schema';
+import type { Job, Jobs } from '@monotonix/schema';
+
+export type HeldJob = {
+  job: Job;
+  failureCount: number;
+  lastFailedAt: number;
+  retryAt: number;
+};
+
+export const BUILD_HELD_JOB_NOW =
+  '"Re-run all jobs" or a manual run builds it now. "Re-run failed jobs" does not.';
 
 type runParam = {
   docClient: DynamoDBDocumentClient;
@@ -17,6 +31,8 @@ type runParam = {
   runId: string;
   now: number;
   ttlSeconds: number;
+  cap: FailureCap | undefined;
+  capped: boolean;
 };
 export const run = async ({
   docClient,
@@ -25,54 +41,47 @@ export const run = async ({
   runId,
   now,
   ttlSeconds,
-}: runParam): Promise<Jobs> => {
+  cap,
+  capped,
+}: runParam): Promise<{ jobs: Jobs; held: HeldJob[] }> => {
   const firstJob = jobs[0];
 
   if (!firstJob) {
-    return jobs;
+    return { jobs, held: [] };
   }
 
-  const res = await docClient.send(
-    new QueryCommand({
-      TableName: table,
-      ConsistentRead: true,
-      KeyConditionExpression: 'pk = :pk',
-      ExpressionAttributeValues: {
-        ':pk': `STATE#${firstJob.context.dedupe_key}`,
-      },
-    }),
+  const states = toStates(
+    await queryAll(docClient, table, `STATE#${firstJob.context.dedupe_key}`),
   );
-  const { successTimestamps, runningStates } = toStates(res.Items ?? []);
 
+  const held: HeldJob[] = [];
   const unfinishedJobs = jobs.filter(job => {
-    const successTs = successTimestamps.get(
-      `${job.context.app_path}#${job.context.job_key}`,
-    );
-    if (
-      successTs !== undefined &&
-      successTs >= job.context.last_commit.timestamp
-    ) {
+    const decision = decideJob({
+      job,
+      states: states.get(jobStatesKey(job)) ?? {},
+      runId,
+      now,
+      cap,
+      capped,
+    });
+    const prefix = `${job.context.label}: ${job.context.last_commit.hash}`;
+    if (decision.kind === 'claim') {
+      return true;
+    }
+    if (decision.kind === 'skip') {
       info(
-        `${job.context.label}: ${job.context.last_commit.hash}: Skip: Job is already in success state`,
+        decision.reason === 'success'
+          ? `${prefix}: Skip: Job is already in success state`
+          : `${prefix}: Skip: Job is already running in run ${decision.holder?.runId ?? '(unknown)'} for commit ${decision.holder?.commitHash}`,
       );
       return false;
     }
-    const running = runningStates.get(
-      `${job.context.app_path}#${job.context.job_key}`,
+    const { failureCount, lastFailedAt, retryAt } = decision;
+    held.push({ job, failureCount, lastFailedAt, retryAt });
+    notice(
+      `${prefix}: Held: Job has failed ${failureCount} times on this commit. A push or scheduled run tries it again after ${toIsoString(retryAt)}. ${BUILD_HELD_JOB_NOW}`,
     );
-    if (
-      running &&
-      running.runId !== runId &&
-      (running.commitTs > job.context.last_commit.timestamp ||
-        (running.commitTs === job.context.last_commit.timestamp &&
-          running.ttl >= now))
-    ) {
-      info(
-        `${job.context.label}: ${job.context.last_commit.hash}: Skip: Job is already running in run ${running.runId ?? '(unknown)'} for commit ${running.commitHash}`,
-      );
-      return false;
-    }
-    return true;
+    return false;
   });
 
   const claimedJobs = await Promise.all(
@@ -96,19 +105,46 @@ export const run = async ({
     }),
   );
 
-  return claimedJobs.filter(job => job !== undefined);
+  return { jobs: claimedJobs.filter(job => job !== undefined), held };
 };
 
-type RunningState = Pick<
-  StateItem,
-  'commitTs' | 'commitHash' | 'runId' | 'ttl'
->;
+export const toIsoString = (epochSeconds: number) =>
+  new Date(epochSeconds * 1000).toISOString();
 
-const toStates = (items: unknown[]) => {
-  const successTimestamps = new Map<string, number>();
-  const runningStates = new Map<string, RunningState>();
+const queryAll = async (
+  docClient: DynamoDBDocumentClient,
+  table: string,
+  pk: string,
+) => {
+  const items: NonNullable<QueryCommandOutput['Items']> = [];
+  let exclusiveStartKey: QueryCommandOutput['LastEvaluatedKey'];
+  do {
+    const res = await docClient.send(
+      new QueryCommand({
+        TableName: table,
+        ConsistentRead: true,
+        KeyConditionExpression: 'pk = :pk',
+        ExpressionAttributeValues: { ':pk': pk },
+        ExclusiveStartKey: exclusiveStartKey,
+      }),
+    );
+    items.push(...(res.Items ?? []));
+    exclusiveStartKey = res.LastEvaluatedKey;
+  } while (exclusiveStartKey);
+  return items;
+};
+
+const jobStatesKey = (job: Job) =>
+  `${job.context.app_path}#${job.context.job_key}`;
+
+const toStates = (items: Record<string, unknown>[]) => {
+  const states = new Map<string, JobStates>();
 
   for (const item of items) {
+    // An item that a later version writes is not this version's to read.
+    if (typeof item.jobStatus === 'string' && !isJobStatus(item.jobStatus)) {
+      continue;
+    }
     const result = StateItemSchema.safeParse(item);
     if (!result.success) {
       warning(
@@ -117,13 +153,20 @@ const toStates = (items: unknown[]) => {
       continue;
     }
     const key = `${result.data.appPath}#${result.data.jobKey}`;
-    if (result.data.jobStatus === 'success') {
-      successTimestamps.set(key, result.data.commitTs);
+    const jobStates = states.get(key) ?? {};
+    switch (result.data.jobStatus) {
+      case 'success':
+        jobStates.success = result.data;
+        break;
+      case 'running':
+        jobStates.running = result.data;
+        break;
+      case 'failure':
+        jobStates.failure = result.data;
+        break;
     }
-    if (result.data.jobStatus === 'running') {
-      runningStates.set(key, result.data);
-    }
+    states.set(key, jobStates);
   }
 
-  return { successTimestamps, runningStates };
+  return states;
 };

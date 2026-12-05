@@ -15,6 +15,12 @@ inputs:
   claim-ttl:
     description: 'TTL for the claim on each kept job. It only needs to cover the time from this step until the build job reaches set-dynamodb-state-to-running (format: 1d, 1h, 1m, 1s)'
     default: '15m'
+  max-failures:
+    description: 'Hold a job in push and scheduled runs once it has failed this many times on the same commit of its app. Empty (the default) means no cap'
+    default: ''
+  failure-cooldown:
+    description: 'Time after the last failure of a held job before a push or scheduled run tries it once more (format: 1d, 1h, 1m, 1s). Empty (the default) means 2h when max-failures is set'
+    default: ''
 
 outputs:
   result:

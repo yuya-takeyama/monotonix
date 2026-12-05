@@ -1,32 +1,22 @@
-import type { ConditionalCheckFailedException } from '@aws-sdk/client-dynamodb';
 import {
   DeleteCommand,
   type DynamoDBDocumentClient,
   PutCommand,
 } from '@aws-sdk/lib-dynamodb';
 import type { Job } from '@monotonix/schema';
-import { z } from 'zod';
+import {
+  type HeldStatus,
+  isConditionalCheckFailed,
+  type RunningState,
+  type StateItem,
+  stateKey,
+} from './stateItem.js';
 
-export const StateItemSchema = z.object({
-  pk: z.string(),
-  sk: z.string(),
-  appPath: z.string(),
-  jobKey: z.string(),
-  jobStatus: z.enum(['claimed', 'running', 'success']),
-  commitTs: z.number(),
-  commitHash: z.string(),
-  runId: z.string().optional(),
-  ttl: z.number(),
-});
-
-export type StateItem = z.infer<typeof StateItemSchema>;
-
-export type HeldStatus = Exclude<StateItem['jobStatus'], 'success'>;
-
-export const stateKey = (job: Job, jobStatus: StateItem['jobStatus']) => ({
-  pk: `STATE#${job.context.dedupe_key}`,
-  sk: `${job.context.app_path}#${job.context.job_key}#${jobStatus}`,
-});
+export * from './decision.js';
+export * from './duration.js';
+export * from './failureCap.js';
+export * from './recordFailure.js';
+export * from './stateItem.js';
 
 export const getRunId = (env: NodeJS.ProcessEnv = process.env): string => {
   const runId = env.GITHUB_RUN_ID;
@@ -36,17 +26,11 @@ export const getRunId = (env: NodeJS.ProcessEnv = process.env): string => {
   return runId;
 };
 
-// Matched by name so a second bundled copy of the SDK cannot defeat instanceof.
-export const isConditionalCheckFailed = (
-  err: unknown,
-): err is ConditionalCheckFailedException =>
-  err instanceof Error && err.name === 'ConditionalCheckFailedException';
-
 export type AcquireResult =
   | { acquired: true }
   | {
       acquired: false;
-      holder: Partial<Pick<StateItem, 'runId' | 'commitHash' | 'commitTs'>>;
+      holder: Partial<Pick<RunningState, 'runId' | 'commitHash' | 'commitTs'>>;
     };
 
 type HeldStateParams = {
@@ -138,43 +122,4 @@ export const releaseState = async ({
     }
     throw err;
   }
-};
-
-export const parseDuration = (duration: string): number => {
-  const regex = /(\d+)(\D+)/g;
-  let matches: RegExpExecArray | null;
-  let totalSeconds = 0;
-  let lastIndex = 0;
-
-  do {
-    matches = regex.exec(duration);
-    if (matches?.[1] && matches[2]) {
-      const value = Number(matches[1]);
-      const unit = matches[2];
-
-      switch (unit) {
-        case 'd':
-          totalSeconds += value * 60 * 60 * 24;
-          break;
-        case 'h':
-          totalSeconds += value * 60 * 60;
-          break;
-        case 'm':
-          totalSeconds += value * 60;
-          break;
-        case 's':
-          totalSeconds += value;
-          break;
-        default:
-          throw new Error(`Invalid unit: ${unit}`);
-      }
-      lastIndex = regex.lastIndex;
-    }
-  } while (matches !== null);
-
-  if (lastIndex !== duration.length) {
-    throw new Error(`Invalid format: ${duration}`);
-  }
-
-  return totalSeconds;
 };

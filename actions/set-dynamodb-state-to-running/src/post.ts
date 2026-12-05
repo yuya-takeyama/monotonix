@@ -21,7 +21,8 @@ import { ACQUIRED_STATE, getAwsCredentialsFromState } from './utils';
       throw new Error(`Invalid job status: ${jobStatus}`);
     }
     const ttlDuration = parseDuration(getInput('success-ttl'));
-    const ttl = Math.floor(Date.now() / 1000) + ttlDuration;
+    const now = Math.floor(Date.now() / 1000);
+    const ttl = now + ttlDuration;
 
     await runPost({
       docClient: DynamoDBDocumentClient.from(
@@ -35,6 +36,7 @@ import { ACQUIRED_STATE, getAwsCredentialsFromState } from './utils';
       acquired: getState(ACQUIRED_STATE) === 'true',
       jobStatus,
       runId: getRunId(),
+      now,
       ttl,
     });
   } catch (error) {

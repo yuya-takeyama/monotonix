@@ -307,6 +307,42 @@ To keep claims accurate, set up the workflow this way:
 
 If a run is cancelled or fails after `filter-jobs-by-dynamodb-state` and before its build job reaches `set-dynamodb-state-to-running`, for example when `fail-fast` cancels queued matrix jobs, its claim blocks that job for the same commit until `claim-ttl` passes. Keep `claim-ttl` just above the usual wait between the setup job and the start of the build jobs. If a build job waits longer than that, another run for the same commit can claim the job and then fail in `set-dynamodb-state-to-running`. Runs for newer commits are not blocked. A re-run of the same workflow run keeps its claim, because the run ID does not change.
 
+### Holding jobs that keep failing
+
+On a long-lived branch such as `main`, a job that fails runs again on every push until someone fixes it, including pushes that do not touch its app. To stop that, set `max-failures` on `filter-jobs-by-dynamodb-state`:
+
+```yaml
+- uses: yuya-takeyama/monotonix/actions/filter-jobs-by-dynamodb-state@main
+  with:
+    dynamodb-table: YOUR-TABLE
+    dynamodb-region: YOUR-REGION
+    max-failures: 3
+    failure-cooldown: 2h # optional
+```
+
+- `max-failures`: a positive integer. When a job has failed this many times on the current commit of its app, runs hold it. Empty (the default) means no cap, and the action behaves as before.
+- `failure-cooldown`: how long after its last failure a held job is tried once more (format: `1d`, `2h`, `30m`, `1s`, or a combination). Empty (the default) means `2h`. Setting it without `max-failures` is an error.
+
+Only the first attempt of a run started by `push` or `schedule` holds jobs. Pull requests, manual runs (`workflow_dispatch`), `repository_dispatch` and re-runs always build. A held job is dropped like a job that is already in success state. It gets a notice annotation, and the step summary lists every held job with its commit, its failure count and the time after which it is tried again. A run in which every job is held or skipped has an empty matrix, so it is not red.
+
+The commit of a job is the last commit that touched its app or its `depends_on`. A new commit of the app starts the count from zero, so a fix builds as soon as it is pushed. A commit that does not touch the app, such as a workflow change or a rotated secret, keeps the app's commit, so the job stays held until the cooldown passes.
+
+Once the cooldown has passed, the next push or scheduled run builds the job once. No run is started for it, so if nothing triggers the workflow, the job waits. If that build fails, the job is held for another cooldown.
+
+To build a held job now, use "Re-run all jobs" on the run that held it, or run the workflow manually. "Re-run failed jobs" does not build it, because the setup job that held it succeeded and is not re-run.
+
+The post step of `set-dynamodb-state-to-running` records a failure when the job fails after the main step took the running state. It records before it releases the running and claimed states, whatever the inputs of `filter-jobs-by-dynamodb-state` are, in a failure state that expires with `success-ttl`. It needs no new IAM permission. These do not count as failures:
+
+- The main step failed because another run holds the running state for the same or a newer commit.
+- The job was cancelled, by `fail-fast`, a concurrency group or a person.
+- The job failed before it reached `set-dynamodb-state-to-running`.
+- The runner died, or the post step could not reach DynamoDB.
+- The commit of the job is unknown, because `load-jobs` could not read it. Such a job is never held.
+
+A job that hits `timeout-minutes` may not count, because GitHub may report it to the post step as cancelled rather than failed.
+
+Use the same version of `filter-jobs-by-dynamodb-state` and `set-dynamodb-state-to-running`. An older `filter-jobs-by-dynamodb-state` logs a parse warning for each failure state it reads until the state expires, and an older `set-dynamodb-state-to-running` records no failures, so `max-failures` never holds anything.
+
 ## AWS Setup
 
 ### 1. Create DynamoDB Table

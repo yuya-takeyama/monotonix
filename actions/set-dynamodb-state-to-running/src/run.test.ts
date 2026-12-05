@@ -1,4 +1,8 @@
-import { PutCommand } from '@aws-sdk/lib-dynamodb';
+import {
+  DeleteCommand,
+  type DynamoDBDocumentClient,
+  PutCommand,
+} from '@aws-sdk/lib-dynamodb';
 import { acquireState, stateKey } from '@monotonix/dynamodb-common';
 import {
   buildJob,
@@ -54,15 +58,17 @@ describe.skipIf(!testEndpoint)('set-dynamodb-state-to-running', () => {
     runId: string,
     job: Job,
     acquired: boolean,
-    jobStatus: 'success' | 'failure',
+    jobStatus: 'success' | 'failure' | 'cancelled',
+    docClient: DynamoDBDocumentClient = db.docClient,
   ) =>
     runPost({
-      docClient: db.docClient,
+      docClient,
       table: db.table,
       job,
       acquired,
       jobStatus,
       runId,
+      now: now + 60,
       ttl: now + 86400,
     });
 
@@ -262,6 +268,103 @@ describe.skipIf(!testEndpoint)('set-dynamodb-state-to-running', () => {
     expect(await db.getState(x, 'running')).toMatchObject({
       runId: 'run-b',
       commitHash: 'beef001',
+    });
+  });
+
+  describe('recording failures', () => {
+    // Passes every command to DynamoDB Local and logs which item it wrote,
+    // or throws instead for a PutItem of a failure item when asked to.
+    const logging = (failRecording = false) => {
+      const log: string[] = [];
+      const docClient = {
+        send: async (command: unknown) => {
+          if (command instanceof PutCommand) {
+            const status = String(command.input.Item?.jobStatus);
+            if (failRecording && status === 'failure') {
+              throw new Error('recording failed');
+            }
+            log.push(`put ${status}`);
+          }
+          if (command instanceof DeleteCommand) {
+            log.push(
+              `delete ${String(command.input.Key?.sk).split('#').pop()}`,
+            );
+          }
+          return db.docClient.send(command as PutCommand);
+        },
+      } as unknown as DynamoDBDocumentClient;
+      return { docClient, log };
+    };
+
+    test('records a failure of the commit it started before it releases the running and claimed states', async () => {
+      await setup('run-a', x);
+      await start('run-a', x);
+      const { docClient, log } = logging();
+
+      await finish('run-a', x, true, 'failure', docClient);
+
+      expect(log).toEqual(['put failure', 'delete running', 'delete claimed']);
+      expect(await db.getState(x, 'failure')).toMatchObject({
+        commitHash: 'c0ffee0',
+        failureCount: 1,
+        lastFailedAt: now + 60,
+        ttl: now + 86400,
+      });
+      expect(await db.getState(x, 'running')).toBeUndefined();
+      expect(await db.getState(x, 'claimed')).toBeUndefined();
+    });
+
+    test('counts each failure of the same commit', async () => {
+      for (const runId of ['run-a', 'run-b']) {
+        await setup(runId, x);
+        await start(runId, x);
+        await finish(runId, x, true, 'failure');
+      }
+
+      expect(await db.getState(x, 'failure')).toMatchObject({
+        failureCount: 2,
+      });
+    });
+
+    test('records no failure when the build did not start, was cancelled or succeeded', async () => {
+      await setup('run-b', y);
+      await start('run-b', y);
+      await expect(start('run-a', x)).rejects.toThrow(/Run run-b holds/);
+      await finish('run-a', x, false, 'failure');
+      await finish('run-b', y, true, 'cancelled');
+
+      expect(await db.getState(x, 'failure')).toBeUndefined();
+
+      await setup('run-c', z);
+      await start('run-c', z);
+      await finish('run-c', z, true, 'success');
+
+      expect(await db.getState(x, 'failure')).toBeUndefined();
+    });
+
+    test('records no failure for an unknown commit', async () => {
+      const unknown = buildJob({ commitTs: 0, commitHash: '' });
+      await setup('run-a', unknown);
+      await start('run-a', unknown);
+
+      await finish('run-a', unknown, true, 'failure');
+
+      expect(await db.getState(unknown, 'failure')).toBeUndefined();
+      expect(await db.getState(unknown, 'running')).toBeUndefined();
+    });
+
+    test('still releases the running and claimed states when recording the failure throws', async () => {
+      await setup('run-a', x);
+      await start('run-a', x);
+      const { docClient, log } = logging(true);
+
+      await expect(
+        finish('run-a', x, true, 'failure', docClient),
+      ).rejects.toThrow('recording failed');
+
+      expect(log).toEqual(['delete running', 'delete claimed']);
+      expect(await db.getState(x, 'running')).toBeUndefined();
+      expect(await db.getState(x, 'claimed')).toBeUndefined();
     });
   });
 });
