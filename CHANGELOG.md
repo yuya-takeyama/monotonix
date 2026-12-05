@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.0.14] - 2026-12-05
+
 ### Added
 
 - `filter-jobs-by-dynamodb-state` can hold a job that keeps failing on the same commit of its app. With the new `max-failures` input set, a push or scheduled run holds a job that has failed that many times on its current commit, and tries it once more after `failure-cooldown` (default `2h`) has passed since its last failure. Pull requests, manual runs and re-runs always build. Each held job gets a notice annotation, and the step summary lists them all. Both inputs are empty by default, which keeps the current behaviour. The post step of `set-dynamodb-state-to-running` now records each failure of a job that took the running state in a new failure state. Upgrade both actions together: an older `filter-jobs-by-dynamodb-state` logs a parse warning for each failure state it reads until the state expires, and an older `set-dynamodb-state-to-running` records no failures, so `max-failures` never holds anything. [#247](https://github.com/yuya-takeyama/monotonix/pull/247)
