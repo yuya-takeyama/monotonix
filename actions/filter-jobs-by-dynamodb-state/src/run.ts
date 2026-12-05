@@ -5,7 +5,7 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import {
   acquireState,
-  type StateItem,
+  type RunningState,
   StateItemSchema,
 } from '@monotonix/dynamodb-common';
 import { Jobs } from '@monotonix/schema';
@@ -98,11 +98,6 @@ export const run = async ({
 
   return claimedJobs.filter(job => job !== undefined);
 };
-
-type RunningState = Pick<
-  StateItem,
-  'commitTs' | 'commitHash' | 'runId' | 'ttl'
->;
 
 const toStates = (items: unknown[]) => {
   const successTimestamps = new Map<string, number>();
