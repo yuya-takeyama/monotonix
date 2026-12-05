@@ -14,6 +14,18 @@ const itemFields = {
 
 const heldItemFields = { ...itemFields, runId: z.string().optional() };
 
+const failureFields = {
+  failureCount: z.number().int().positive(),
+  lastFailedAt: z.number(),
+};
+
+// The part of a failure item that counts the failures of one commit.
+export const FailureStateSchema = z.object({
+  commitTs: itemFields.commitTs,
+  commitHash: itemFields.commitHash,
+  ...failureFields,
+});
+
 export const StateItemSchema = z.discriminatedUnion('jobStatus', [
   z.object({ ...heldItemFields, jobStatus: z.literal('claimed') }),
   z.object({ ...heldItemFields, jobStatus: z.literal('running') }),
@@ -21,8 +33,7 @@ export const StateItemSchema = z.discriminatedUnion('jobStatus', [
   z.object({
     ...itemFields,
     jobStatus: z.literal('failure'),
-    failureCount: z.number().int().positive(),
-    lastFailedAt: z.number(),
+    ...failureFields,
   }),
 ]);
 
@@ -42,10 +53,7 @@ export type RunningState = Pick<
   'commitTs' | 'commitHash' | 'runId' | 'ttl'
 >;
 
-export type FailureState = Pick<
-  ItemOf<'failure'>,
-  'commitTs' | 'commitHash' | 'failureCount' | 'lastFailedAt'
->;
+export type FailureState = z.infer<typeof FailureStateSchema>;
 
 // The items of one job that decide whether a run builds it.
 export type JobStates = {

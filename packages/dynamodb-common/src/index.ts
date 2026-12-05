@@ -15,6 +15,7 @@ import {
 export * from './decision.js';
 export * from './duration.js';
 export * from './failureCap.js';
+export * from './recordFailure.js';
 export * from './stateItem.js';
 
 export const getRunId = (env: NodeJS.ProcessEnv = process.env): string => {
